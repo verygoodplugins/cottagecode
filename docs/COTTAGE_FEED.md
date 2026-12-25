@@ -479,7 +479,8 @@ The stream does not claim user presence or send messages to agents.
 
 Without a notification, dashboard data is cached for thirty seconds while the stream is
 connected and five seconds when it is not. History is cached for one minute. Pages hold up
-to 500 tasks. Tool and usage notifications reread only the telemetry snapshot. Reconnect,
+to 500 tasks. Tool and usage notifications reread only the telemetry snapshot, unless a
+task change is pending: rows and telemetry are then reread together. Reconnect,
 cursor reset, and reported telemetry gaps force canonical resynchronization. A global
 `task_updated` hint with `payload.resync: true` also resynchronizes inventory when a
 canonical task or parent ID cannot fit telemetry's bounded identifier vocabulary.

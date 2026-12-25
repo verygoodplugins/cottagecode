@@ -172,18 +172,17 @@ export function createHubInventoryReader({
       ]);
     }catch{return null;}finally{clearTimeout(timer);}
   }
-  function publish(toolSnapshot,kept=new Map()) {
-    previous={ok:true,agents:rows.map(cottage=>kept.get(cottage.id)||attachHubTelemetry(cottage,toolSnapshot,now())),keys:new Set(rows.map(row=>row.id)),links:new Map(rows.map(row=>[row.id,new Set([row.id])]))};
+  function publish(toolSnapshot,withheld=()=>false) {
+    previous={ok:true,agents:rows.map(cottage=>attachHubTelemetry(cottage,withheld(cottage.id)?null:toolSnapshot,now())),keys:new Set(rows.map(row=>row.id)),links:new Map(rows.map(row=>[row.id,new Set([row.id])]))};
     return previous;
   }
+  // Tool activity alone. Once a task changes, its rows and telemetry may name
+  // different attempts, so the last coherent picture stands until both reread.
   async function refreshTelemetry() {
-    const readingRevision=revision;
-    const toolSnapshot=await telemetry();
+    const readingRevision=revision,toolSnapshot=await telemetry();
+    if(appliedRevision<canonicalRevision)return previous;
     telemetryRevision=readingRevision;
-    // A changed task may have a new attempt. Its telemetry belongs on the row
-    // that names that attempt, so the old pairing stands until the reread.
-    const all=appliedFullRevision<fullRevision;
-    return publish(toolSnapshot,new Map(previous.agents.filter(agent=>all||changedTasks.has(agent.id)).map(agent=>[agent.id,agent])));
+    return publish(toolSnapshot);
   }
   async function refresh() {
     try {
@@ -248,7 +247,8 @@ export function createHubInventoryReader({
       }
       includeActiveFamilies(tasks,now());
       const toolSnapshot=await telemetryRead;
-      rows=[...tasks.values()];publish(toolSnapshot);
+      rows=[...tasks.values()];
+      publish(toolSnapshot,id=>fullRevision>readingFullRevision||changedTasks.get(id)>readingRevision);
       checkedAt=now();failed=false;appliedRevision=telemetryRevision=readingRevision;appliedFullRevision=readingFullRevision;
       for(const [id,value] of changedTasks)if(value<=readingRevision)changedTasks.delete(id);
       return previous;
@@ -258,7 +258,10 @@ export function createHubInventoryReader({
     start(callback) {
       if(!base||stream)return;
       onChange=callback;
-      stream=streamFactory({url:new URL('agent-events/stream',base),token,fetchFn,onChange:invalidate,onDisconnect:()=>{streamLive=false;}});
+      stream=streamFactory({url:new URL('agent-events/stream',base),token,fetchFn,onChange:invalidate,onDisconnect:()=>{
+        streamLive=false;
+        if(wakeTimer!==null){clearTimeout(wakeTimer);wakeTimer=null;scheduleWake(ttl-(now()-checkedAt));}
+      }});
       stream.start();
     },
     stop() {
@@ -269,13 +272,13 @@ export function createHubInventoryReader({
       if(!base)return {ok:true,missing:true,agents:[],keys:new Set(),links:new Map()};
       // One dashboard read holds the Hub's event loop for about half a second,
       // and a busy fleet changes a task every couple of seconds. Changed tasks
-      // wait for the refresh window; tool activity has its own small snapshot.
+      // wait for the refresh window; tool activity alone has its own small snapshot.
       const changed=appliedRevision<canonicalRevision,age=now()-checkedAt;
       // After a failed read only a complete one may answer, so an outage stays visible.
       const quiet=streamLive?liveTtl:ttl,window=changed?Math.min(minRefreshMs,quiet):quiet;
       if(previous&&!failed&&!inFlight&&age<window) {
         if(changed)scheduleWake(window-age);
-        if(telemetryRevision===revision)return previous;
+        if(changed||telemetryRevision===revision)return previous;
         inFlight=refreshTelemetry().finally(()=>{inFlight=null;});
       }
       if(!inFlight)inFlight=(async()=>{

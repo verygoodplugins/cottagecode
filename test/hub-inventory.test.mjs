@@ -7,11 +7,11 @@ import {prCi,normalizePr} from '../src/pr.mjs';
 const now=Date.parse('2026-09-22T06:00:00Z');
 const task=(id,extra={})=>({id,recordKind:'logical_task',task:'Short task',originalRequest:'Full request',status:'running',updatedAt:new Date(now).toISOString(),projectPath:'/projects/autohub',worktreePath:'/projects/autohub/.worktrees/fix',branch:'fix/cursor',source:'codex_app_server',provider:'openai',backend:'codex',sessionId:'session',currentActivity:'Testing pagination',controlTargetId:null,capabilities:{canInspect:true,canRespond:false,canSteer:false},...extra});
 
-function streamingFixture(t,{clock=()=>now,minRefreshMs=0}={}){
+function streamingFixture(t,{clock=()=>now,minRefreshMs=0,ttl=5000}={}){
   const records=new Map([['root',task('root',{version:1})],['other-root',task('other-root',{version:1})]]);
   const dashboard=new Set(['root','other-root']),requests=[];
   let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false,telemetry=[];
-  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:clock,streamCoalesceMs:1,minRefreshMs,
+  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:clock,streamCoalesceMs:1,minRefreshMs,ttl,
     streamFactory:options=>{emit=options.onChange;disconnect=options.onDisconnect;return {start(){starts++;},stop(){stops++;}};},
     fetchFn:async url=>{
       const u=new URL(url),scope=u.searchParams.get('scope');requests.push(u.pathname+u.search);
@@ -133,21 +133,38 @@ test('busy tasks reread the dashboard at most once per refresh window, and the c
   f.records.set('root',task('root',{status:'completed',version:2}));
   for(let i=0;i<4;i++){clock+=2000;f.emit({type:'task',taskId:'root'});await f.reader.read();}
   assert.equal(f.dashboardReads(),1,'eight busy seconds cost no second dashboard');
-  assert.equal(f.telemetryReads(),5,'tool activity stays current while the dashboard waits');
+  assert.equal(f.telemetryReads(),1,'tool activity waits with the rows it belongs to');
   clock+=2000;const value=await f.reader.read();
   assert.equal(f.dashboardReads(),2);assert.equal(value.agents.find(a=>a.id==='root').status,'done');
 });
 
-test('a changed task keeps its last telemetry until its own row is reread',async t=>{
+test('telemetry of a new attempt never lands on the row of the old one',async t=>{
   let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});
-  const scope=(id,tool)=>({taskId:id,currentAttempt:`a:${tool}`,attempts:[{scope:`a:${tool}`,current:true,sessionIds:[],usage:{tokens:{totalTokens:tool},cost:{}}}]});
-  f.setTelemetry([scope('root',1),scope('other-root',1)]);f.emit({type:'resync'});await f.reader.read();
-  const total=(value,id)=>value.agents.find(a=>a.id===id).usage.tokens.totalTokens;
-  f.setTelemetry([scope('root',2),scope('other-root',2)]);f.emit({type:'task',taskId:'root'});clock+=2000;
+  const attempt=n=>['root','other-root'].map(id=>({taskId:id,currentAttempt:`a:${n}`,attempts:[{scope:`a:${n}`,current:true,sessionIds:[],usage:{tokens:{totalTokens:n},cost:{}}}]}));
+  const total=(value,id)=>value.agents.find(a=>a.id===id).usage?.tokens.totalTokens??null;
+  f.setTelemetry(attempt(1));f.emit({type:'resync'});await f.reader.read();
+  // Pending change: the last coherent picture stands.
+  f.setTelemetry(attempt(2));f.emit({type:'task',taskId:'root'});clock+=2000;
+  assert.equal(total(await f.reader.read(),'root'),1);
+  // A retry that lands while the rows are being read: its telemetry is withheld.
+  clock+=8000;f.setDetailHook(async()=>{f.setDetailHook(null);f.emit({type:'task',taskId:'root'});});
   let value=await f.reader.read();
-  assert.equal(total(value,'root'),1,'attempt two never sits on the row of attempt one');
-  assert.equal(total(value,'other-root'),2);
-  clock+=8000;value=await f.reader.read();assert.equal(total(value,'root'),2);
+  assert.equal(total(value,'root'),null);assert.equal(total(value,'other-root'),2);
+  clock+=10000;value=await f.reader.read();assert.equal(total(value,'root'),2);
+});
+
+test('a task change during a telemetry reread discards that telemetry',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});
+  const first=await f.reader.read();
+  f.emit({type:'telemetry',taskId:'root'});const reading=f.reader.read();f.emit({type:'task',taskId:'root'});
+  assert.equal(await reading,first);
+});
+
+test('a pending wakeup moves up when the stream drops',async t=>{
+  const f=streamingFixture(t,{clock:Date.now,minRefreshMs:5000,ttl:40});f.emit({type:'resync'});await f.reader.read();
+  f.emit({type:'task',taskId:'root'});await f.reader.read();
+  await new Promise(resolve=>setTimeout(resolve,20));const before=f.changes;f.disconnect();
+  await new Promise(resolve=>setTimeout(resolve,120));assert.equal(f.changes,before+1);
 });
 
 test('losing the stream with a change pending falls back to the short poll',async t=>{
