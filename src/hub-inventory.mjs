@@ -124,15 +124,22 @@ export function createHubInventoryReader({
       base.pathname=base.pathname.replace(/\/$/,'').replace(/\/v1$/,'')+'/v1/';base.search='';base.hash='';
     } catch {throw new Error('AUTOHUB_HUB_BASE must be an HTTP(S) URL without credentials.');}
   }
-  let previous=null,rows=[],checkedAt=0,streamLive=false,telemetryRevision=0,inFlight=null,history=null,historyCheckedAt=0;
+  let previous=null,rows=[],checkedAt=0,streamLive=false,failed=false,telemetryRevision=0,inFlight=null,history=null,historyCheckedAt=0;
   let revision=0,appliedRevision=0,fullRevision=0,appliedFullRevision=0,canonicalRevision=0;
   const changedTasks=new Map();
-  let stream=null,onChange=null,notifyTimer=null;
+  let stream=null,onChange=null,notifyTimer=null,wakeTimer=null;
   function scheduleChange() {
     if(onChange&&notifyTimer===null) {
       notifyTimer=setTimeout(()=>{notifyTimer=null;onChange?.();},streamCoalesceMs);
       notifyTimer.unref?.();
     }
+  }
+  // A deferred change needs its own wakeup: a feed without the CLI's poll timer
+  // would otherwise show the old state until the next unrelated event.
+  function scheduleWake(delay) {
+    if(!onChange||wakeTimer!==null)return;
+    wakeTimer=setTimeout(()=>{wakeTimer=null;onChange?.();},Math.max(delay,streamCoalesceMs));
+    wakeTimer.unref?.();
   }
   function invalidate(hint) {
     const next=++revision;
@@ -239,10 +246,10 @@ export function createHubInventoryReader({
       includeActiveFamilies(tasks,now());
       const toolSnapshot=await telemetryRead;
       rows=[...tasks.values()];publish(toolSnapshot);
-      checkedAt=now();appliedRevision=telemetryRevision=readingRevision;appliedFullRevision=readingFullRevision;
+      checkedAt=now();failed=false;appliedRevision=telemetryRevision=readingRevision;appliedFullRevision=readingFullRevision;
       for(const [id,value] of changedTasks)if(value<=readingRevision)changedTasks.delete(id);
       return previous;
-    }catch {throw new Error('Hub inventory temporarily unavailable');}
+    }catch {failed=true;throw new Error('Hub inventory temporarily unavailable');}
   }
   return {configured:Boolean(base),
     start(callback) {
@@ -253,7 +260,7 @@ export function createHubInventoryReader({
     },
     stop() {
       stream?.stop();stream=null;onChange=null;streamLive=false;
-      clearTimeout(notifyTimer);notifyTimer=null;
+      clearTimeout(notifyTimer);clearTimeout(wakeTimer);notifyTimer=wakeTimer=null;
     },
     async read(){
       if(!base)return {ok:true,missing:true,agents:[],keys:new Set(),links:new Map()};
@@ -261,7 +268,9 @@ export function createHubInventoryReader({
       // and a busy fleet changes a task every couple of seconds. Changed tasks
       // wait for the refresh window; tool activity has its own small snapshot.
       const changed=appliedRevision<canonicalRevision,age=now()-checkedAt;
-      if(previous&&!inFlight&&age<(changed?minRefreshMs:streamLive?liveTtl:ttl)) {
+      // After a failed read only a complete one may answer, so an outage stays visible.
+      if(previous&&!failed&&!inFlight&&age<(changed?minRefreshMs:streamLive?liveTtl:ttl)) {
+        if(changed)scheduleWake(minRefreshMs-age);
         if(telemetryRevision===revision)return previous;
         inFlight=refreshTelemetry().finally(()=>{inFlight=null;});
       }
@@ -271,7 +280,7 @@ export function createHubInventoryReader({
         // even when canonical writes continue; dirty versions and IDs survive
         // for the next scan rather than requiring global stream quiescence.
         let passes=0;
-        do {await refresh();passes++;}while(appliedRevision<canonicalRevision&&passes<2);
+        do {await refresh();passes++;}while(appliedRevision<canonicalRevision&&passes<2&&now()-checkedAt>=minRefreshMs);
         if(appliedRevision!==revision)scheduleChange();
         return previous;
       })().finally(()=>{inFlight=null;});
