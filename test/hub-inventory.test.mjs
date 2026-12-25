@@ -10,13 +10,13 @@ const task=(id,extra={})=>({id,recordKind:'logical_task',task:'Short task',origi
 function streamingFixture(t,{clock=()=>now,minRefreshMs=0}={}){
   const records=new Map([['root',task('root',{version:1})],['other-root',task('other-root',{version:1})]]);
   const dashboard=new Set(['root','other-root']),requests=[];
-  let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false;
+  let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false,telemetry=[];
   const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:clock,streamCoalesceMs:1,minRefreshMs,
     streamFactory:options=>{emit=options.onChange;disconnect=options.onDisconnect;return {start(){starts++;},stop(){stops++;}};},
     fetchFn:async url=>{
       const u=new URL(url),scope=u.searchParams.get('scope');requests.push(u.pathname+u.search);
       if(offline)return {ok:false,status:503};
-      if(u.pathname.endsWith('/snapshot'))return {ok:true,json:async()=>({tasks:[],coverage:{complete:true}})};
+      if(u.pathname.endsWith('/snapshot'))return {ok:true,json:async()=>({tasks:telemetry,coverage:{complete:true}})};
       if(u.pathname==='/v1/tasks')return {ok:true,json:async()=>({tasks:[...records.values()].filter(row=>!row.archived&&(scope!=='dashboard'||dashboard.has(row.id))).map(row=>structuredClone(row)),has_more:false})};
       const id=decodeURIComponent(u.pathname.slice('/v1/tasks/'.length));
       if(detailHook){const result=await detailHook(id);if(result)return result;}
@@ -25,7 +25,7 @@ function streamingFixture(t,{clock=()=>now,minRefreshMs=0}={}){
     }});
   reader.start(()=>{changes++;});t.after(()=>reader.stop());
   return {reader,records,dashboard,requests,emit:hint=>emit(hint),disconnect:()=>disconnect?.(),get changes(){return changes;},get starts(){return starts;},get stops(){return stops;},
-    setDetailHook(value){detailHook=value;},setOffline(value){offline=value;},
+    setDetailHook(value){detailHook=value;},setOffline(value){offline=value;},setTelemetry(value){telemetry=value;},
     dashboardReads:()=>requests.filter(value=>value.includes('scope=dashboard')).length,
     telemetryReads:()=>requests.filter(value=>value.includes('/snapshot')).length,
     historyReads:()=>requests.filter(value=>value.includes('scope=history')).length,
@@ -129,13 +129,31 @@ test('telemetry invalidations refresh enrichment without historical paging or li
 });
 
 test('busy tasks reread the dashboard at most once per refresh window, and the change still lands',async t=>{
-  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});await f.reader.read();
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
   f.records.set('root',task('root',{status:'completed',version:2}));
   for(let i=0;i<4;i++){clock+=2000;f.emit({type:'task',taskId:'root'});await f.reader.read();}
   assert.equal(f.dashboardReads(),1,'eight busy seconds cost no second dashboard');
   assert.equal(f.telemetryReads(),5,'tool activity stays current while the dashboard waits');
   clock+=2000;const value=await f.reader.read();
   assert.equal(f.dashboardReads(),2);assert.equal(value.agents.find(a=>a.id==='root').status,'done');
+});
+
+test('a changed task keeps its last telemetry until its own row is reread',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});
+  const scope=(id,tool)=>({taskId:id,currentAttempt:`a:${tool}`,attempts:[{scope:`a:${tool}`,current:true,sessionIds:[],usage:{tokens:{totalTokens:tool},cost:{}}}]});
+  f.setTelemetry([scope('root',1),scope('other-root',1)]);f.emit({type:'resync'});await f.reader.read();
+  const total=(value,id)=>value.agents.find(a=>a.id===id).usage.tokens.totalTokens;
+  f.setTelemetry([scope('root',2),scope('other-root',2)]);f.emit({type:'task',taskId:'root'});clock+=2000;
+  let value=await f.reader.read();
+  assert.equal(total(value,'root'),1,'attempt two never sits on the row of attempt one');
+  assert.equal(total(value,'other-root'),2);
+  clock+=8000;value=await f.reader.read();assert.equal(total(value,'root'),2);
+});
+
+test('losing the stream with a change pending falls back to the short poll',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
+  f.emit({type:'task',taskId:'root'});clock+=5000;await f.reader.read();assert.equal(f.dashboardReads(),1);
+  f.disconnect();await f.reader.read();assert.equal(f.dashboardReads(),2);
 });
 
 test('a change that lands during a dashboard read waits for the next window too',async t=>{

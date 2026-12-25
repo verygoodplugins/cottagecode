@@ -172,15 +172,18 @@ export function createHubInventoryReader({
       ]);
     }catch{return null;}finally{clearTimeout(timer);}
   }
-  function publish(toolSnapshot) {
-    previous={ok:true,agents:rows.map(cottage=>attachHubTelemetry(cottage,toolSnapshot,now())),keys:new Set(rows.map(row=>row.id)),links:new Map(rows.map(row=>[row.id,new Set([row.id])]))};
+  function publish(toolSnapshot,kept=new Map()) {
+    previous={ok:true,agents:rows.map(cottage=>kept.get(cottage.id)||attachHubTelemetry(cottage,toolSnapshot,now())),keys:new Set(rows.map(row=>row.id)),links:new Map(rows.map(row=>[row.id,new Set([row.id])]))};
     return previous;
   }
   async function refreshTelemetry() {
     const readingRevision=revision;
     const toolSnapshot=await telemetry();
     telemetryRevision=readingRevision;
-    return publish(toolSnapshot);
+    // A changed task may have a new attempt. Its telemetry belongs on the row
+    // that names that attempt, so the old pairing stands until the reread.
+    const all=appliedFullRevision<fullRevision;
+    return publish(toolSnapshot,new Map(previous.agents.filter(agent=>all||changedTasks.has(agent.id)).map(agent=>[agent.id,agent])));
   }
   async function refresh() {
     try {
@@ -269,8 +272,9 @@ export function createHubInventoryReader({
       // wait for the refresh window; tool activity has its own small snapshot.
       const changed=appliedRevision<canonicalRevision,age=now()-checkedAt;
       // After a failed read only a complete one may answer, so an outage stays visible.
-      if(previous&&!failed&&!inFlight&&age<(changed?minRefreshMs:streamLive?liveTtl:ttl)) {
-        if(changed)scheduleWake(minRefreshMs-age);
+      const quiet=streamLive?liveTtl:ttl,window=changed?Math.min(minRefreshMs,quiet):quiet;
+      if(previous&&!failed&&!inFlight&&age<window) {
+        if(changed)scheduleWake(window-age);
         if(telemetryRevision===revision)return previous;
         inFlight=refreshTelemetry().finally(()=>{inFlight=null;});
       }
