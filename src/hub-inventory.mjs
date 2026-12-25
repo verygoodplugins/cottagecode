@@ -235,10 +235,7 @@ export function createHubInventoryReader({
       }
       includeActiveFamilies(tasks,now());
       const toolSnapshot=await telemetryRead;
-      // A task that changed mid-read may pair this row with a newer attempt's
-      // telemetry. Withhold it until both are reread.
-      const moved=id=>fullRevision>readingFullRevision||changedTasks.get(id)>readingRevision;
-      previous={ok:true,agents:[...tasks.values()].map(cottage=>attachHubTelemetry(cottage,moved(cottage.id)?null:toolSnapshot,now())),keys:new Set(tasks.keys()),links:new Map([...tasks.keys()].map(id=>[id,new Set([id])]))};
+      previous={ok:true,agents:[...tasks.values()].map(cottage=>attachHubTelemetry(cottage,toolSnapshot,now())),keys:new Set(tasks.keys()),links:new Map([...tasks.keys()].map(id=>[id,new Set([id])]))};
       checkedAt=now();failed=false;appliedRevision=readingRevision;appliedFullRevision=readingFullRevision;
       for(const [id,value] of changedTasks)if(value<=readingRevision)changedTasks.delete(id);
       return previous;

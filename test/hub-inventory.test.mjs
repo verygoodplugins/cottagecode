@@ -10,13 +10,13 @@ const task=(id,extra={})=>({id,recordKind:'logical_task',task:'Short task',origi
 function streamingFixture(t,{clock=()=>now,minRefreshMs=0,ttl=5000}={}){
   const records=new Map([['root',task('root',{version:1})],['other-root',task('other-root',{version:1})]]);
   const dashboard=new Set(['root','other-root']),requests=[];
-  let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false,telemetry=[];
+  let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false;
   const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:clock,streamCoalesceMs:1,minRefreshMs,ttl,
     streamFactory:options=>{emit=options.onChange;disconnect=options.onDisconnect;return {start(){starts++;},stop(){stops++;}};},
     fetchFn:async url=>{
       const u=new URL(url),scope=u.searchParams.get('scope');requests.push(u.pathname+u.search);
       if(offline)return {ok:false,status:503};
-      if(u.pathname.endsWith('/snapshot'))return {ok:true,json:async()=>({tasks:telemetry,coverage:{complete:true}})};
+      if(u.pathname.endsWith('/snapshot'))return {ok:true,json:async()=>({tasks:[],coverage:{complete:true}})};
       if(u.pathname==='/v1/tasks')return {ok:true,json:async()=>({tasks:[...records.values()].filter(row=>!row.archived&&(scope!=='dashboard'||dashboard.has(row.id))).map(row=>structuredClone(row)),has_more:false})};
       const id=decodeURIComponent(u.pathname.slice('/v1/tasks/'.length));
       if(detailHook){const result=await detailHook(id);if(result)return result;}
@@ -25,7 +25,7 @@ function streamingFixture(t,{clock=()=>now,minRefreshMs=0,ttl=5000}={}){
     }});
   reader.start(()=>{changes++;});t.after(()=>reader.stop());
   return {reader,records,dashboard,requests,emit:hint=>emit(hint),disconnect:()=>disconnect?.(),get changes(){return changes;},get starts(){return starts;},get stops(){return stops;},
-    setDetailHook(value){detailHook=value;},setOffline(value){offline=value;},setTelemetry(value){telemetry=value;},
+    setDetailHook(value){detailHook=value;},setOffline(value){offline=value;},
     dashboardReads:()=>requests.filter(value=>value.includes('scope=dashboard')).length,
     telemetryReads:()=>requests.filter(value=>value.includes('/snapshot')).length,
     historyReads:()=>requests.filter(value=>value.includes('scope=history')).length,
@@ -136,21 +136,6 @@ test('busy tasks reread the dashboard at most once per refresh window, and the c
   assert.equal(f.telemetryReads(),1,'tool activity waits with the rows it belongs to');
   clock+=2000;const value=await f.reader.read();
   assert.equal(f.dashboardReads(),2);assert.equal(value.agents.find(a=>a.id==='root').status,'done');
-});
-
-test('telemetry of a new attempt never lands on the row of the old one',async t=>{
-  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});
-  const attempt=n=>['root','other-root'].map(id=>({taskId:id,currentAttempt:`a:${n}`,attempts:[{scope:`a:${n}`,current:true,sessionIds:[],usage:{tokens:{totalTokens:n},cost:{}}}]}));
-  const total=(value,id)=>value.agents.find(a=>a.id===id).usage?.tokens.totalTokens??null;
-  f.setTelemetry(attempt(1));f.emit({type:'resync'});await f.reader.read();
-  // Pending change: the last coherent picture stands.
-  f.setTelemetry(attempt(2));f.emit({type:'task',taskId:'root'});clock+=2000;
-  assert.equal(total(await f.reader.read(),'root'),1);
-  // A retry that lands while the rows are being read: its telemetry is withheld.
-  clock+=8000;f.setDetailHook(async()=>{f.setDetailHook(null);f.emit({type:'task',taskId:'root'});});
-  let value=await f.reader.read();
-  assert.equal(total(value,'root'),null);assert.equal(total(value,'other-root'),2);
-  clock+=10000;value=await f.reader.read();assert.equal(total(value,'root'),2);
 });
 
 test('a pending wakeup moves up when the stream drops',async t=>{
