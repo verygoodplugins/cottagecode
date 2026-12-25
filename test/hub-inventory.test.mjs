@@ -153,13 +153,6 @@ test('telemetry of a new attempt never lands on the row of the old one',async t=
   clock+=10000;value=await f.reader.read();assert.equal(total(value,'root'),2);
 });
 
-test('a task change during a telemetry reread discards that telemetry',async t=>{
-  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});
-  const first=await f.reader.read();
-  f.emit({type:'telemetry',taskId:'root'});const reading=f.reader.read();f.emit({type:'task',taskId:'root'});
-  assert.equal(await reading,first);
-});
-
 test('a pending wakeup moves up when the stream drops',async t=>{
   const f=streamingFixture(t,{clock:Date.now,minRefreshMs:5000,ttl:40});f.emit({type:'resync'});await f.reader.read();
   f.emit({type:'task',taskId:'root'});await f.reader.read();
@@ -200,10 +193,11 @@ test('a deferred change wakes the feed once its window passes, unless stopped',a
   await new Promise(resolve=>setTimeout(resolve,120));assert.equal(f.changes,stopped);
 });
 
-test('tool activity alone rereads only the telemetry snapshot',async t=>{
-  let clock=now;const f=streamingFixture(t,{clock:()=>clock});f.emit({type:'resync'});await f.reader.read();
-  const before=f.requests.length;clock+=2000;f.emit({type:'telemetry',taskId:'root'});await f.reader.read();
-  assert.deepEqual(f.requests.slice(before),['/v1/agent-events/snapshot?limit=200']);
+test('tool activity shares the refresh window and is reread with its rows',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
+  for(let i=0;i<4;i++){clock+=2000;f.emit({type:'telemetry',taskId:'root'});await f.reader.read();}
+  assert.deepEqual([f.dashboardReads(),f.telemetryReads()],[1,1]);
+  clock+=2000;await f.reader.read();assert.deepEqual([f.dashboardReads(),f.telemetryReads()],[2,2]);
 });
 
 test('a live stream stretches the quiet poll; losing it returns to the short one',async t=>{

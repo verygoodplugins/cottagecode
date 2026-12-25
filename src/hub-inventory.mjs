@@ -124,7 +124,7 @@ export function createHubInventoryReader({
       base.pathname=base.pathname.replace(/\/$/,'').replace(/\/v1$/,'')+'/v1/';base.search='';base.hash='';
     } catch {throw new Error('AUTOHUB_HUB_BASE must be an HTTP(S) URL without credentials.');}
   }
-  let previous=null,rows=[],checkedAt=0,streamLive=false,failed=false,telemetryRevision=0,inFlight=null,history=null,historyCheckedAt=0;
+  let previous=null,checkedAt=0,streamLive=false,failed=false,inFlight=null,history=null,historyCheckedAt=0;
   let revision=0,appliedRevision=0,fullRevision=0,appliedFullRevision=0,canonicalRevision=0;
   const changedTasks=new Map();
   let stream=null,onChange=null,notifyTimer=null,wakeTimer=null;
@@ -171,18 +171,6 @@ export function createHubInventoryReader({
         new Promise(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null);},Math.max(1,telemetryTimeoutMs));}),
       ]);
     }catch{return null;}finally{clearTimeout(timer);}
-  }
-  function publish(toolSnapshot,withheld=()=>false) {
-    previous={ok:true,agents:rows.map(cottage=>attachHubTelemetry(cottage,withheld(cottage.id)?null:toolSnapshot,now())),keys:new Set(rows.map(row=>row.id)),links:new Map(rows.map(row=>[row.id,new Set([row.id])]))};
-    return previous;
-  }
-  // Tool activity alone. Once a task changes, its rows and telemetry may name
-  // different attempts, so the last coherent picture stands until both reread.
-  async function refreshTelemetry() {
-    const readingRevision=revision,toolSnapshot=await telemetry();
-    if(appliedRevision<canonicalRevision)return previous;
-    telemetryRevision=readingRevision;
-    return publish(toolSnapshot);
   }
   async function refresh() {
     try {
@@ -247,9 +235,11 @@ export function createHubInventoryReader({
       }
       includeActiveFamilies(tasks,now());
       const toolSnapshot=await telemetryRead;
-      rows=[...tasks.values()];
-      publish(toolSnapshot,id=>fullRevision>readingFullRevision||changedTasks.get(id)>readingRevision);
-      checkedAt=now();failed=false;appliedRevision=telemetryRevision=readingRevision;appliedFullRevision=readingFullRevision;
+      // A task that changed mid-read may pair this row with a newer attempt's
+      // telemetry. Withhold it until both are reread.
+      const moved=id=>fullRevision>readingFullRevision||changedTasks.get(id)>readingRevision;
+      previous={ok:true,agents:[...tasks.values()].map(cottage=>attachHubTelemetry(cottage,moved(cottage.id)?null:toolSnapshot,now())),keys:new Set(tasks.keys()),links:new Map([...tasks.keys()].map(id=>[id,new Set([id])]))};
+      checkedAt=now();failed=false;appliedRevision=readingRevision;appliedFullRevision=readingFullRevision;
       for(const [id,value] of changedTasks)if(value<=readingRevision)changedTasks.delete(id);
       return previous;
     }catch {failed=true;throw new Error('Hub inventory temporarily unavailable');}
@@ -271,15 +261,14 @@ export function createHubInventoryReader({
     async read(){
       if(!base)return {ok:true,missing:true,agents:[],keys:new Set(),links:new Map()};
       // One dashboard read holds the Hub's event loop for about half a second,
-      // and a busy fleet changes a task every couple of seconds. Changed tasks
-      // wait for the refresh window; tool activity alone has its own small snapshot.
-      const changed=appliedRevision<canonicalRevision,age=now()-checkedAt;
-      // After a failed read only a complete one may answer, so an outage stays visible.
-      const quiet=streamLive?liveTtl:ttl,window=changed?Math.min(minRefreshMs,quiet):quiet;
+      // and a busy fleet emits an event every couple of seconds, so changes wait
+      // for the refresh window. After a failed read only a complete one may
+      // answer, so an outage stays visible.
+      const changed=appliedRevision<revision,age=now()-checkedAt,quiet=streamLive?liveTtl:ttl;
+      const window=changed?Math.min(minRefreshMs,quiet):quiet;
       if(previous&&!failed&&!inFlight&&age<window) {
         if(changed)scheduleWake(window-age);
-        if(changed||telemetryRevision===revision)return previous;
-        inFlight=refreshTelemetry().finally(()=>{inFlight=null;});
+        return previous;
       }
       if(!inFlight)inFlight=(async()=>{
         // An event arriving during canonical hydration cannot be marked served
