@@ -113,7 +113,7 @@ export function toInventoryCottage(task, now=Date.now()) {
 
 export function createHubInventoryReader({
   baseUrl=process.env.AUTOHUB_HUB_BASE || '',token=process.env.AUTOHUB_HUB_TOKEN || process.env.COTTAGE_HUB_TOKEN || '',
-  fetchFn=globalThis.fetch,now=Date.now,ttl=5000,pageSize=500,historyTtl=60000,timeoutMs=45000,telemetryTimeoutMs=3000,
+  fetchFn=globalThis.fetch,now=Date.now,ttl=5000,liveTtl=30000,minRefreshMs=10000,pageSize=500,historyTtl=60000,timeoutMs=45000,telemetryTimeoutMs=3000,
   streamFactory=createHubEventStream,streamCoalesceMs=100,
 }={}) {
   let base=null;
@@ -124,19 +124,26 @@ export function createHubInventoryReader({
       base.pathname=base.pathname.replace(/\/$/,'').replace(/\/v1$/,'')+'/v1/';base.search='';base.hash='';
     } catch {throw new Error('AUTOHUB_HUB_BASE must be an HTTP(S) URL without credentials.');}
   }
-  let previous=null,checkedAt=0,inFlight=null,history=null,historyCheckedAt=0;
+  let previous=null,checkedAt=0,streamLive=false,failed=false,inFlight=null,history=null,historyCheckedAt=0;
   let revision=0,appliedRevision=0,fullRevision=0,appliedFullRevision=0,canonicalRevision=0;
   const changedTasks=new Map();
-  let stream=null,onChange=null,notifyTimer=null;
+  let stream=null,onChange=null,notifyTimer=null,wakeTimer=null;
   function scheduleChange() {
     if(onChange&&notifyTimer===null) {
       notifyTimer=setTimeout(()=>{notifyTimer=null;onChange?.();},streamCoalesceMs);
       notifyTimer.unref?.();
     }
   }
+  // A deferred change needs its own wakeup: a feed without the CLI's poll timer
+  // would otherwise show the old state until the next unrelated event.
+  function scheduleWake(delay) {
+    if(!onChange||wakeTimer!==null)return;
+    wakeTimer=setTimeout(()=>{wakeTimer=null;onChange?.();},Math.max(delay,streamCoalesceMs));
+    wakeTimer.unref?.();
+  }
   function invalidate(hint) {
     const next=++revision;
-    if(hint.type==='resync'){fullRevision=next;canonicalRevision=next;}
+    if(hint.type==='resync'){streamLive=true;fullRevision=next;canonicalRevision=next;}
     else if(hint.type==='task'&&typeof hint.taskId==='string') {
       canonicalRevision=next;
       changedTasks.set(hint.taskId,next);
@@ -229,32 +236,44 @@ export function createHubInventoryReader({
       includeActiveFamilies(tasks,now());
       const toolSnapshot=await telemetryRead;
       previous={ok:true,agents:[...tasks.values()].map(cottage=>attachHubTelemetry(cottage,toolSnapshot,now())),keys:new Set(tasks.keys()),links:new Map([...tasks.keys()].map(id=>[id,new Set([id])]))};
-      checkedAt=now();appliedRevision=readingRevision;appliedFullRevision=readingFullRevision;
+      checkedAt=now();failed=false;appliedRevision=readingRevision;appliedFullRevision=readingFullRevision;
       for(const [id,value] of changedTasks)if(value<=readingRevision)changedTasks.delete(id);
       return previous;
-    }catch {throw new Error('Hub inventory temporarily unavailable');}
+    }catch {failed=true;throw new Error('Hub inventory temporarily unavailable');}
   }
   return {configured:Boolean(base),
     start(callback) {
       if(!base||stream)return;
       onChange=callback;
-      stream=streamFactory({url:new URL('agent-events/stream',base),token,fetchFn,onChange:invalidate});
+      stream=streamFactory({url:new URL('agent-events/stream',base),token,fetchFn,onChange:invalidate,onDisconnect:()=>{
+        streamLive=false;
+        if(wakeTimer!==null){clearTimeout(wakeTimer);wakeTimer=null;scheduleWake(ttl-(now()-checkedAt));}
+      }});
       stream.start();
     },
     stop() {
-      stream?.stop();stream=null;onChange=null;
-      clearTimeout(notifyTimer);notifyTimer=null;
+      stream?.stop();stream=null;onChange=null;streamLive=false;
+      clearTimeout(notifyTimer);clearTimeout(wakeTimer);notifyTimer=wakeTimer=null;
     },
     async read(){
       if(!base)return {ok:true,missing:true,agents:[],keys:new Set(),links:new Map()};
-      if(previous && appliedRevision===revision && now()-checkedAt<ttl)return previous;
+      // One dashboard read holds the Hub's event loop for about half a second,
+      // and a busy fleet emits an event every couple of seconds, so changes wait
+      // for the refresh window. After a failed read only a complete one may
+      // answer, so an outage stays visible.
+      const changed=appliedRevision<revision,age=now()-checkedAt,quiet=streamLive?liveTtl:ttl;
+      const window=changed?Math.min(minRefreshMs,quiet):quiet;
+      if(previous&&!failed&&!inFlight&&age<window) {
+        if(changed)scheduleWake(window-age);
+        return previous;
+      }
       if(!inFlight)inFlight=(async()=>{
         // An event arriving during canonical hydration cannot be marked served
         // by the older response. Catch up once, then publish a coherent pass
         // even when canonical writes continue; dirty versions and IDs survive
         // for the next scan rather than requiring global stream quiescence.
         let passes=0;
-        do {await refresh();passes++;}while(appliedRevision<canonicalRevision&&passes<2);
+        do {await refresh();passes++;}while(appliedRevision<canonicalRevision&&passes<2&&now()-checkedAt>=minRefreshMs);
         if(appliedRevision!==revision)scheduleChange();
         return previous;
       })().finally(()=>{inFlight=null;});

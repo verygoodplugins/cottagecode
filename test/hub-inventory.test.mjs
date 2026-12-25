@@ -7,14 +7,15 @@ import {prCi,normalizePr} from '../src/pr.mjs';
 const now=Date.parse('2026-09-22T06:00:00Z');
 const task=(id,extra={})=>({id,recordKind:'logical_task',task:'Short task',originalRequest:'Full request',status:'running',updatedAt:new Date(now).toISOString(),projectPath:'/projects/autohub',worktreePath:'/projects/autohub/.worktrees/fix',branch:'fix/cursor',source:'codex_app_server',provider:'openai',backend:'codex',sessionId:'session',currentActivity:'Testing pagination',controlTargetId:null,capabilities:{canInspect:true,canRespond:false,canSteer:false},...extra});
 
-function streamingFixture(t){
+function streamingFixture(t,{clock=()=>now,minRefreshMs=0,ttl=5000}={}){
   const records=new Map([['root',task('root',{version:1})],['other-root',task('other-root',{version:1})]]);
   const dashboard=new Set(['root','other-root']),requests=[];
-  let emit,starts=0,stops=0,changes=0,detailHook=null;
-  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:()=>now,streamCoalesceMs:1,
-    streamFactory:options=>{emit=options.onChange;return {start(){starts++;},stop(){stops++;}};},
+  let emit,disconnect,starts=0,stops=0,changes=0,detailHook=null,offline=false;
+  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:clock,streamCoalesceMs:1,minRefreshMs,ttl,
+    streamFactory:options=>{emit=options.onChange;disconnect=options.onDisconnect;return {start(){starts++;},stop(){stops++;}};},
     fetchFn:async url=>{
       const u=new URL(url),scope=u.searchParams.get('scope');requests.push(u.pathname+u.search);
+      if(offline)return {ok:false,status:503};
       if(u.pathname.endsWith('/snapshot'))return {ok:true,json:async()=>({tasks:[],coverage:{complete:true}})};
       if(u.pathname==='/v1/tasks')return {ok:true,json:async()=>({tasks:[...records.values()].filter(row=>!row.archived&&(scope!=='dashboard'||dashboard.has(row.id))).map(row=>structuredClone(row)),has_more:false})};
       const id=decodeURIComponent(u.pathname.slice('/v1/tasks/'.length));
@@ -23,8 +24,10 @@ function streamingFixture(t){
       return row?{ok:true,json:async()=>structuredClone(row)}:{ok:false,status:404};
     }});
   reader.start(()=>{changes++;});t.after(()=>reader.stop());
-  return {reader,records,dashboard,requests,emit:hint=>emit(hint),get changes(){return changes;},get starts(){return starts;},get stops(){return stops;},
-    setDetailHook(value){detailHook=value;},
+  return {reader,records,dashboard,requests,emit:hint=>emit(hint),disconnect:()=>disconnect?.(),get changes(){return changes;},get starts(){return starts;},get stops(){return stops;},
+    setDetailHook(value){detailHook=value;},setOffline(value){offline=value;},
+    dashboardReads:()=>requests.filter(value=>value.includes('scope=dashboard')).length,
+    telemetryReads:()=>requests.filter(value=>value.includes('/snapshot')).length,
     historyReads:()=>requests.filter(value=>value.includes('scope=history')).length,
     child:(id='child',extra={})=>task(id,{recordKind:'external_session',parentId:'root',source:'codex_rollout',sessionId:`session-${id}`,isStale:false,version:1,...extra})};
 }
@@ -79,7 +82,7 @@ test('sustained canonical changes publish a coherent pass without waiting for gl
   const thirdGate=new Promise(resolve=>{releaseThird=resolve;});
   const child=()=>task('child',{recordKind:'external_session',parentId:'root',isStale:false,version,
     status:version%2?'running':'completed'});
-  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:()=>now,streamCoalesceMs:1,
+  const reader=createHubInventoryReader({baseUrl:'http://hub.test',now:()=>now,streamCoalesceMs:1,minRefreshMs:0,
     streamFactory:options=>{emit=options.onChange;return {start(){},stop(){}};},
     fetchFn:async url=>{
       const u=new URL(url);
@@ -123,6 +126,70 @@ test('telemetry invalidations refresh enrichment without historical paging or li
   assert.equal(f.historyReads(),1);assert.equal(f.requests.slice(before).some(path=>path==='/v1/tasks/child'),false);
   assert.equal(f.requests.filter(path=>path.includes('/snapshot')).length,2);
   await new Promise(resolve=>setTimeout(resolve,5));assert.equal(f.changes,1,'bursts produce one scan wakeup');
+});
+
+test('busy tasks reread the dashboard at most once per refresh window, and the change still lands',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
+  f.records.set('root',task('root',{status:'completed',version:2}));
+  for(let i=0;i<4;i++){clock+=2000;f.emit({type:'task',taskId:'root'});await f.reader.read();}
+  assert.equal(f.dashboardReads(),1,'eight busy seconds cost no second dashboard');
+  assert.equal(f.telemetryReads(),1,'tool activity waits with the rows it belongs to');
+  clock+=2000;const value=await f.reader.read();
+  assert.equal(f.dashboardReads(),2);assert.equal(value.agents.find(a=>a.id==='root').status,'done');
+});
+
+test('a pending wakeup moves up when the stream drops',async t=>{
+  const f=streamingFixture(t,{clock:Date.now,minRefreshMs:5000,ttl:40});f.emit({type:'resync'});await f.reader.read();
+  f.emit({type:'task',taskId:'root'});await f.reader.read();
+  await new Promise(resolve=>setTimeout(resolve,20));const before=f.changes;f.disconnect();
+  await new Promise(resolve=>setTimeout(resolve,120));assert.equal(f.changes,before+1);
+});
+
+test('losing the stream with a change pending falls back to the short poll',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
+  f.emit({type:'task',taskId:'root'});clock+=5000;await f.reader.read();assert.equal(f.dashboardReads(),1);
+  f.disconnect();await f.reader.read();assert.equal(f.dashboardReads(),2);
+});
+
+test('a change that lands during a dashboard read waits for the next window too',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});await f.reader.read();
+  clock+=10000;f.emit({type:'task',taskId:'root'});
+  f.setDetailHook(async()=>{f.setDetailHook(null);f.emit({type:'task',taskId:'other-root'});});
+  await f.reader.read();
+  assert.equal(f.dashboardReads(),2,'the overlapping change does not buy a second read');
+  clock+=10000;await f.reader.read();assert.equal(f.dashboardReads(),3);
+});
+
+test('a task hint during a Hub outage never passes cached rows off as a recovery',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});await f.reader.read();
+  f.setOffline(true);clock+=6000;await assert.rejects(f.reader.read());
+  f.emit({type:'task',taskId:'root'});clock+=1000;await assert.rejects(f.reader.read());
+  f.setOffline(false);assert.equal((await f.reader.read()).ok,true);
+});
+
+test('a deferred change wakes the feed once its window passes, unless stopped',async t=>{
+  const f=streamingFixture(t,{clock:Date.now,minRefreshMs:60});await f.reader.read();
+  f.emit({type:'task',taskId:'root'});await f.reader.read();
+  await new Promise(resolve=>setTimeout(resolve,20));const early=f.changes;
+  await new Promise(resolve=>setTimeout(resolve,120));
+  assert.equal(f.changes,early+1,'one trailing wakeup');
+  await f.reader.read();f.emit({type:'task',taskId:'root'});await f.reader.read();
+  await new Promise(resolve=>setTimeout(resolve,20));const stopped=f.changes;f.reader.stop();
+  await new Promise(resolve=>setTimeout(resolve,120));assert.equal(f.changes,stopped);
+});
+
+test('tool activity shares the refresh window and is reread with its rows',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock,minRefreshMs:10000});f.emit({type:'resync'});await f.reader.read();
+  for(let i=0;i<4;i++){clock+=2000;f.emit({type:'telemetry',taskId:'root'});await f.reader.read();}
+  assert.deepEqual([f.dashboardReads(),f.telemetryReads()],[1,1]);
+  clock+=2000;await f.reader.read();assert.deepEqual([f.dashboardReads(),f.telemetryReads()],[2,2]);
+});
+
+test('a live stream stretches the quiet poll; losing it returns to the short one',async t=>{
+  let clock=now;const f=streamingFixture(t,{clock:()=>clock});f.emit({type:'resync'});await f.reader.read();
+  clock+=29000;await f.reader.read();assert.equal(f.dashboardReads(),1);
+  f.disconnect();await f.reader.read();assert.equal(f.dashboardReads(),2,'no hints can arrive, so polling carries it');
+  clock+=5000;await f.reader.read();assert.equal(f.dashboardReads(),3);
 });
 
 test('reconnect or reset invalidates full history and start/stop own a single subscription',async t=>{

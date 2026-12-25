@@ -5,7 +5,7 @@ const identifier = value => typeof value === 'string' && value.length <= 128 &&
 const cursorValue = value => typeof value === 'string' && /^\d{1,40}$/.test(value);
 
 export function createHubEventStream({
-  url, token = '', fetchFn = globalThis.fetch, onChange = () => {},
+  url, token = '', fetchFn = globalThis.fetch, onChange = () => {}, onDisconnect = () => {},
   retryMs = 2000, connectTimeoutMs = 10000, idleTimeoutMs = 45000,
   maxFrameBytes = 256 * 1024,
 } = {}) {
@@ -100,6 +100,7 @@ export function createHubEventStream({
       if (generation === current) {
         clearConnectionTimers(); controller = currentReader = null;
         if (active) {
+          onDisconnect();
           const delay = Math.min(30000, reconnectMs * 2 ** Math.min(failures, 4));
           retryTimer = setTimeout(() => { retryTimer = null; void connect(current); }, delay);
           retryTimer.unref?.();

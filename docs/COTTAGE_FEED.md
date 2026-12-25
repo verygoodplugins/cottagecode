@@ -470,15 +470,18 @@ npx --yes http-server . -p 9999 --cors
 
 The Node process keeps one authenticated connection to Hub's shared
 `GET /v1/agent-events/stream`. A canonical `task_updated` notification wakes inventory
-hydration immediately, including new children, lifecycle changes, and explicit parent
-links. Event payloads are invalidation hints; canonical task detail remains the
+hydration, including new children, lifecycle changes, and explicit parent links. Changes
+within ten seconds of the last dashboard read wait for that window to pass: one read costs
+the Hub about half a second, and a busy fleet changes a task every couple of seconds.
+Event payloads are invalidation hints; canonical task detail remains the
 authority for status, ancestry, readiness, and permissions. New snapshots reach the
 browser through the local notification stream and use the existing layout/path logic.
 The stream does not claim user presence or send messages to agents.
 
-Fallback reads cache dashboard data for five seconds and history for one
-minute, using up to 500 tasks per page. Task-change notifications bypass those delays;
-tool and usage notifications update telemetry without repaging all history. Reconnect,
+Without a notification, dashboard data is cached for thirty seconds while the stream is
+connected and five seconds when it is not. History is cached for one minute. Pages hold up
+to 500 tasks. Tool and usage notifications follow the same ten-second window, so rows and
+telemetry are always reread together, without repaging all history. Reconnect,
 cursor reset, and reported telemetry gaps force canonical resynchronization. A global
 `task_updated` hint with `payload.resync: true` also resynchronizes inventory when a
 canonical task or parent ID cannot fit telemetry's bounded identifier vocabulary.
